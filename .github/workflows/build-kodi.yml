@@ -85,7 +85,21 @@ jobs:
             "ndk;${NDK_VERSION}"
           echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
-
+          
+      - name: Fix Android command-line tools layout
+        run: |
+          mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools"
+          TOOLS_DIR="$(find "$ANDROID_SDK_ROOT/cmdline-tools" \
+            -mindepth 1 -maxdepth 1 -type d \
+            ! -name latest | head -n 1)"
+          if [ -z "$TOOLS_DIR" ]; then
+            echo "Android command-line tools directory not found"
+            exit 1
+          fi
+          ln -sfn "$TOOLS_DIR" "$ANDROID_SDK_ROOT/cmdline-tools/latest"
+          test -f "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          echo "Android command-line tools path verified"
+          
       - name: Fetch exact Kodi source tag
         env:
           SOURCE_TAG: ${{ inputs.source_tag }}

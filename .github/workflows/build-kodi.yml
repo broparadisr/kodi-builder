@@ -140,7 +140,7 @@ jobs:
                   raise SystemExit(f"Expected exactly one {key} entry in version.txt; found {count}")
               return updated
 
-          text = replace_key(text, "APP_NAME", app_name)
+          text = replace_key(text, "APP_NAME", "Kodi")
           text = replace_key(text, "APP_PACKAGE", app_id)
           version_file.write_text(text, encoding="utf-8")
 

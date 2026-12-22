@@ -1,4 +1,183 @@
-run: |
+name: Build Kodi Piers RC2 (Android)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "Official Kodi source tag"
+        required: true
+        default: "22.0rc2-Piers"
+        type: string
+      app_name:
+        description: "Android app display name"
+        required: true
+        default: "Kodi Piers RC2"
+        type: string
+      application_id:
+        description: "Unique Android application ID"
+        required: true
+        default: "com.broparadisr.kodipiersrc2"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kodi-piers-rc2-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.abi }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: armeabi-v7a
+            host: arm-linux-androideabi
+          - abi: arm64-v8a
+            host: aarch64-linux-android
+
+    env:
+      ANDROID_SDK_ROOT: ${{ runner.temp }}/android-sdk
+      ANDROID_HOME: ${{ runner.temp }}/android-sdk
+      NDK_VERSION: "28.2.13676358"
+      ANDROID_PLATFORM: "37.0"
+      ANDROID_BUILD_TOOLS: "37.0.0"
+      KODI_SOURCE: ${{ github.workspace }}/kodi
+      ANDROID_TOOLS_DIR: ${{ runner.temp }}/android-tools
+
+    steps:
+      - name: Check out builder repository
+        uses: actions/checkout@v4
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf automake autopoint build-essential bison \
+            cmake curl default-jdk flex gawk gcc g++ git gperf \
+            lib32stdc++6 lib32z1 lib32z1-dev libcurl4-openssl-dev \
+            libtool libtool-bin make nasm pkg-config python3 \
+            unzip zip zlib1g-dev
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform, build tools and NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-${ANDROID_PLATFORM}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Fetch exact Kodi source tag
+        env:
+          SOURCE_TAG: ${{ inputs.source_tag }}
+        run: |
+          git init "$KODI_SOURCE"
+          git -C "$KODI_SOURCE" remote add origin https://github.com/xbmc/xbmc.git
+          git -C "$KODI_SOURCE" fetch --depth=1 origin "refs/tags/${SOURCE_TAG}:refs/tags/${SOURCE_TAG}"
+          git -C "$KODI_SOURCE" checkout --detach "refs/tags/${SOURCE_TAG}"
+          echo "Building Kodi source:"
+          git -C "$KODI_SOURCE" log -1 --format='%H %s'
+
+      - name: Set independent app name and package ID
+        env:
+          APP_NAME_INPUT: ${{ inputs.app_name }}
+          APP_ID_INPUT: ${{ inputs.application_id }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          source = Path(os.environ["KODI_SOURCE"])
+          version_file = source / "version.txt"
+          text = version_file.read_text(encoding="utf-8")
+
+          app_name = os.environ["APP_NAME_INPUT"].strip()
+          app_id = os.environ["APP_ID_INPUT"].strip()
+
+          if not app_name:
+              raise SystemExit("App name cannot be empty")
+          if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+", app_id):
+              raise SystemExit(f"Invalid Android application ID: {app_id}")
+
+          def replace_key(content, key, value):
+              pattern = rf"(?m)^{re.escape(key)}\s+.*$"
+              updated, count = re.subn(pattern, f"{key} {value}", content)
+              if count != 1:
+                  raise SystemExit(f"Expected exactly one {key} entry in version.txt; found {count}")
+              return updated
+
+          text = replace_key(text, "APP_NAME", app_name)
+          text = replace_key(text, "APP_PACKAGE", app_id)
+          version_file.write_text(text, encoding="utf-8")
+
+          print("Configured version.txt:")
+          for line in text.splitlines():
+              if line.startswith(("APP_NAME ", "APP_PACKAGE ")):
+                  print(line)
+          PY
+
+      - name: Prepare Android signing key
+        run: |
+          mkdir -p "$HOME/.android"
+          keytool -genkeypair \
+            -keystore "$HOME/.android/debug.keystore" \
+            -storepass android \
+            -keypass android \
+            -alias androiddebugkey \
+            -dname "CN=Kodi Piers RC2,O=Independent Kodi Build,C=CA" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000
+
+      - name: Bootstrap Kodi unified depends
+        working-directory: ${{ env.KODI_SOURCE }}/tools/depends
+        run: ./bootstrap
+
+      - name: Configure and build native dependencies
+        working-directory: ${{ env.KODI_SOURCE }}/tools/depends
+        env:
+          TARGET_HOST: ${{ matrix.host }}
+        run: |
+          mkdir -p "$ANDROID_TOOLS_DIR/xbmc-tarballs"
+          ./configure \
+            --with-tarballs="$ANDROID_TOOLS_DIR/xbmc-tarballs" \
+            --host="$TARGET_HOST" \
+            --with-sdk-path="$ANDROID_SDK_ROOT" \
+            --with-ndk-path="$ANDROID_NDK_HOME" \
+            --prefix="$ANDROID_TOOLS_DIR/xbmc-depends"
+          make -j"$(nproc)"
+
+      - name: Build Kodi binary add-ons
+        working-directory: ${{ env.KODI_SOURCE }}
+        run: |
+          make -j"$(nproc)" -C tools/depends/target/binary-addons
+
+      - name: Configure Kodi CMake build
+        working-directory: ${{ env.KODI_SOURCE }}
+        run: |
+          make -C tools/depends/target/cmakebuildsys BUILD_DIR="$KODI_SOURCE/build"
+
+      - name: Compile Kodi
+        working-directory: ${{ env.KODI_SOURCE }}/build
+        run: |
           make -j"$(nproc)"
 
       - name: Package APK
